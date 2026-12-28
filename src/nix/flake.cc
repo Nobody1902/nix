@@ -1169,6 +1169,8 @@ struct CmdFlakeArchive : FlakeCommand, MixJSON, MixDryRun, MixNoCheckSigs
     }
 };
 
+static constexpr auto maxNonStandardOutputRecursionDepth = 2;
+
 struct CmdFlakeShow : FlakeCommand, MixJSON
 {
     bool showLegacy = false;
@@ -1256,6 +1258,29 @@ struct CmdFlakeShow : FlakeCommand, MixJSON
                 // skipping it at all.
                 return true;
             }
+        };
+
+        auto describeType = [&](eval_cache::AttrCursor & v) -> std::string {
+            try {
+                auto & val = v.forceValue();
+                switch (val.type()) {
+                    case nInt: return "int";
+                    case nBool: return "bool";
+                    case nNull: return "null";
+                    case nFloat: return "float";
+                    case nString: return "string";
+                    case nPath: return "path";
+                    case nAttrs: return v.isDerivation() ? "derivation" : "attrs";
+                    case nList: return "list";
+                    case nFunction: return val.isLambda() ? "lambda" : "function";
+                    case nExternal: return "external";
+                    case nThunk: // should not happen after forceValue()
+                    case nFailed:
+                        return "unknown";
+                }
+            } catch (EvalError &) {
+            }
+            return "unknown";
         };
 
         std::function<nlohmann::json(
@@ -1465,20 +1490,60 @@ struct CmdFlakeShow : FlakeCommand, MixJSON
                     }
                 }
 
-                else {
+                else if (
+                    (attrPath.size() == 1 && attrPathS[0] == "overlay")
+                    || (attrPath.size() == 2 && attrPathS[0] == "overlays")
+                    || (attrPath.size() == 2 && attrPathS[0] == "nixosConfigurations")
+                    || (attrPath.size() == 1 && attrPathS[0] == "nixosModule")
+                    || (attrPath.size() == 2 && attrPathS[0] == "nixosModules")) {
                     auto [type, description] = (attrPath.size() == 1 && attrPathS[0] == "overlay")
                                                        || (attrPath.size() == 2 && attrPathS[0] == "overlays")
                                                    ? std::make_pair("nixpkgs-overlay", "Nixpkgs overlay")
                                                : attrPath.size() == 2 && attrPathS[0] == "nixosConfigurations"
                                                    ? std::make_pair("nixos-configuration", "NixOS configuration")
-                                               : (attrPath.size() == 1 && attrPathS[0] == "nixosModule")
-                                                       || (attrPath.size() == 2 && attrPathS[0] == "nixosModules")
-                                                   ? std::make_pair("nixos-module", "NixOS module")
-                                                   : std::make_pair("unknown", "unknown");
+                                                   : std::make_pair("nixos-module", "NixOS module");
                     if (json) {
                         j.emplace("type", type);
                     } else {
                         logger->coutStyled("%s: " ANSI_WARNING "%s" ANSI_NORMAL, headerPrefix, description);
+                    }
+                }
+
+                else {
+                    // Non-standard output
+                    bool isDrv = false;
+                    try {
+                        isDrv = visitor.isDerivation();
+                    } catch (EvalError &) {
+                    }
+
+                    if (isDrv) {
+                        showDerivation();
+                    } else if (attrPath.size() < maxNonStandardOutputRecursionDepth) {
+                        bool isAttrs = false;
+                        try {
+                            visitor.getAttrs();
+                            isAttrs = true;
+                        } catch (EvalError &) {
+                        }
+
+                        if (isAttrs) {
+                            recurse();
+                        } else {
+                            auto type = describeType(visitor);
+                            if (json)
+                                j.emplace("type", type);
+                            else
+                                logger->coutStyled("%s: " ANSI_WARNING "%s" ANSI_NORMAL, headerPrefix, type);
+                        }
+                    } else {
+                        auto type = describeType(visitor);
+                        if (type == "derivation")
+                            showDerivation();
+                        else if (json)
+                            j.emplace("type", type);
+                        else
+                            logger->coutStyled("%s: " ANSI_WARNING "%s" ANSI_NORMAL, headerPrefix, type);
                     }
                 }
             } catch (EvalError & e) {
